@@ -1,7 +1,7 @@
 # Double-Entry Ledger — Архитектура и спецификация ядра
 
-**Стек:** Go (`net/http`, `pgx/v5`), PostgreSQL (Storage & ACID), Python (`asyncio` + `httpx` для конкурентных тестов).  
-**Текущий этап:** Реализованы миграция `001_init.sql`, базовый HTTP/PostgreSQL-контур и транзакционная логика перевода (`Transfer`).
+**Стек:** Go (`net/http`, `pgx/v5`), PostgreSQL (Storage & ACID), Python (`asyncio` + `httpx` + `psycopg` для конкурентных и инвариантных тестов).  
+**Текущий этап:** Реализованы миграция `001_init.sql`, базовый HTTP/PostgreSQL-контур, транзакционная логика перевода (`Transfer`) и конкурентные тесты `tests/stress_test.py`.
 
 ---
 
@@ -67,13 +67,13 @@
 
 | # | Сценарий / сбой | Ожидаемая защита | Статус |
 |---|---|---|---|
-| 1 | **TOCTOU / Double Spend:** N параллельных списаний с одного счета на сумму, превышающую баланс | `SELECT ... FOR UPDATE` до проверки баланса + `CHECK (balance >= 0)` | Ожидает прогона |
-| 2 | **Deadlock:** встречные параллельные переводы `A -> B` и `B -> A` | Каноническая сортировка ID при блокировке + retry на `40P01` | Реализовано, не прогнано |
-| 3 | **Replay / Double Click:** одновременные запросы с одним `Idempotency-Key` | `UNIQUE (user_id, key)` в `idempotency_keys` | Реализовано, не прогнано |
-| 4 | **Key Reuse Tampering:** повтор `Idempotency-Key` с измененной суммой или получателем | Сверка SHA-256 `request_hash` | Реализовано, не прогнано |
-| 5 | **Self-Transfer:** перевод самому себе (`from == to`) | Проверка `from != to` в сервисе и репозитории | Реализовано, не прогнано |
-| 6 | **Invalid Input:** отрицательная или нулевая сумма, переполнение `int64` | Валидация суммы (`> 0`) + `CHECK (amount <> 0)` | Реализовано, не прогнано |
-| 7 | **IDOR / BOLA:** попытка списать деньги с чужого или системного `from_account_id` | Сверка `type = USER` и `account.owner_id == user_id` | Реализовано, не прогнано |
+| 1 | **TOCTOU / Double Spend:** N параллельных списаний с одного счета на сумму, превышающую баланс | `SELECT ... FOR UPDATE` до проверки баланса + `CHECK (balance >= 0)` | Проверено (`tests/stress_test.py`) |
+| 2 | **Deadlock:** встречные параллельные переводы `A -> B` и `B -> A` | Каноническая сортировка ID при блокировке + retry на `40P01` | Проверено (`tests/stress_test.py`) |
+| 3 | **Replay / Double Click:** одновременные запросы с одним `Idempotency-Key` | `UNIQUE (user_id, key)` в `idempotency_keys` | Проверено (`tests/stress_test.py`) |
+| 4 | **Key Reuse Tampering:** повтор `Idempotency-Key` с измененной суммой или получателем | Сверка SHA-256 `request_hash` | Проверено (`tests/stress_test.py`) |
+| 5 | **Self-Transfer:** перевод самому себе (`from == to`) | Проверка `from != to` в сервисе и репозитории | Проверено (`tests/stress_test.py`) |
+| 6 | **Invalid Input:** отрицательная или нулевая сумма, переполнение `int64` | Валидация суммы (`> 0`) + `CHECK (amount <> 0)` + маппинг `22003` | Проверено (`tests/stress_test.py`) |
+| 7 | **IDOR / BOLA:** попытка списать деньги с чужого или системного `from_account_id` | Сверка `type = USER` и `account.owner_id == user_id` | Проверено (`tests/stress_test.py`) |
 
 ---
 
@@ -91,5 +91,5 @@
 - [x] Схема БД и миграция `001_init.sql`
 - [x] Структура Go-проекта (`config`, `domain`, `repository`, `service`, `transport`)
 - [x] Реализация метода `Transfer` (`pgxpool`, `FOR UPDATE`, идемпотентность, `RequestHash`)
-- [ ] Интеграционный прогон и конкурентные тесты (`asyncio` + `httpx`)
+- [x] Интеграционный прогон и конкурентные тесты (`tests/stress_test.py`: `asyncio` + `httpx` + `psycopg`)
 - [ ] JWT-аутентификация, эндпоинты `Deposit`/`Withdrawal`

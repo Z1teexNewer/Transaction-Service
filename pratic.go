@@ -42,12 +42,19 @@ func main() {
 	acc, err := GetAccountByID(ctx, pool, fakeID)
 	fmt.Printf("GetAccountByID(fake): acc=%v, err=%v (is NotFound: %v)\n", acc, err, errors.Is(err, domain.ErrAccountNotFound))
 
+<<<<<<< HEAD
 	// 2) Реальный UUID
+=======
+	// 2) реальный UUID 
+>>>>>>> f3b47fe56f1a24efd3266708259ea13c83a63a36
 	realID := "e28b8891-3634-451b-821b-70641bdcbbec"
 	acc, err = GetAccountByID(ctx, pool, realID)
 	fmt.Printf("GetAccountByID(real): acc=%+v, err=%v\n", acc, err)
 
+<<<<<<< HEAD
 	//FreezeAccount
+=======
+>>>>>>> f3b47fe56f1a24efd3266708259ea13c83a63a36
 	err = FreezeAccount(ctx, pool, fakeID)
 	fmt.Printf("FreezeAccount(fake): err=%v (is NotFound: %v)\n", err, errors.Is(err, domain.ErrAccountNotFound))
 }
