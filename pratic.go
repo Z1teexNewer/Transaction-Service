@@ -1,4 +1,5 @@
 package main
+//Повтор прошлого, опомниться
 
 import (
 	"context"
@@ -36,17 +37,17 @@ func main() {
 
 	//ТЕСТЫ ВАААА
 
-	// 1) Несуществующий UUID -> должны поймать domain.ErrAccountNotFound
+	// 1) Несуществующий UUID
 	fakeID := "00000000-0000-0000-0000-000000000000"
 	acc, err := GetAccountByID(ctx, pool, fakeID)
 	fmt.Printf("GetAccountByID(fake): acc=%v, err=%v (is NotFound: %v)\n", acc, err, errors.Is(err, domain.ErrAccountNotFound))
 
-	// 2) Подставь сюда реальный UUID счёта из своей БД, чтобы увидеть данные:
+	// 2) Реальный UUID
 	realID := "e28b8891-3634-451b-821b-70641bdcbbec"
 	acc, err = GetAccountByID(ctx, pool, realID)
 	fmt.Printf("GetAccountByID(real): acc=%+v, err=%v\n", acc, err)
 
-	// --- Тест Задачи №2: FreezeAccount ---
+	//FreezeAccount
 	err = FreezeAccount(ctx, pool, fakeID)
 	fmt.Printf("FreezeAccount(fake): err=%v (is NotFound: %v)\n", err, errors.Is(err, domain.ErrAccountNotFound))
 }
