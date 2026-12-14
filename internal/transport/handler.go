@@ -1,5 +1,6 @@
 package transport
 
+//TODO: 
 import (
 	"encoding/json"
 	"errors"
@@ -18,15 +19,17 @@ const maxRequestBodyBytes int64 = 1 << 20 // 1 MiB
 
 // Handler exposes HTTP endpoints and delegates business operations to services.
 type Handler struct {
-	ledger *service.LedgerService
-	auth   *service.AuthService
+	ledger      *service.LedgerService
+	auth        *service.AuthService
+	adminAPIKey []byte
 }
 
-// NewHandler creates an HTTP Handler wired to the given LedgerService and AuthService.
-func NewHandler(ledger *service.LedgerService, auth *service.AuthService) *Handler {
+// NewHandler creates an HTTP Handler wired to the given services and internal admin key.
+func NewHandler(ledger *service.LedgerService, auth *service.AuthService, adminAPIKey string) *Handler {
 	return &Handler{
-		ledger: ledger,
-		auth:   auth,
+		ledger:      ledger,
+		auth:        auth,
+		adminAPIKey: []byte(adminAPIKey),
 	}
 }
 
@@ -39,6 +42,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/accounts", h.authMiddleware(h.handleCreateAccount))
 	mux.HandleFunc("GET /api/v1/accounts", h.authMiddleware(h.handleListAccounts))
 	mux.HandleFunc("GET /api/v1/accounts/{id}/transactions", h.authMiddleware(h.handleListAccountTransactions))
+	mux.HandleFunc("POST /api/v1/deposits", h.adminKeyMiddleware(h.authMiddleware(h.handleDeposit)))
 	mux.HandleFunc("POST /api/v1/transfers", h.authMiddleware(h.handleTransfer))
 	return mux
 }
@@ -200,6 +204,52 @@ func (h *Handler) handleListAccountTransactions(w http.ResponseWriter, r *http.R
 		Limit:      page.Limit,
 		HasMore:    page.HasMore,
 		NextCursor: page.NextCursor,
+	})
+}
+
+func (h *Handler) handleDeposit(w http.ResponseWriter, r *http.Request) {
+	userID, ok := UserIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+		return
+	}
+
+	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idempotencyKey == "" {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "Idempotency-Key header is required")
+		return
+	}
+
+	var req dto.DepositRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	accountID, err := uuid.Parse(strings.TrimSpace(req.AccountID))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "account_id must be a valid UUID")
+		return
+	}
+
+	tx, err := h.ledger.Deposit(r.Context(), service.DepositInput{
+		UserID:         userID,
+		ToAccountID:    accountID.String(),
+		Amount:         req.Amount,
+		Description:    req.Description,
+		IdempotencyKey: idempotencyKey,
+		ResponseStatus: http.StatusCreated,
+	})
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, dto.DepositResponse{
+		TransactionID: tx.ID,
+		Type:          string(tx.Type),
+		Status:        string(tx.Status),
+		Description:   tx.Description,
+		CreatedAt:     tx.CreatedAt,
 	})
 }
 

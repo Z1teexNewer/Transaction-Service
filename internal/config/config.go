@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	minJWTSecretLen = 32
-	defaultJWTTTL   = 24 * time.Hour
+	minJWTSecretLen   = 32
+	minAdminAPIKeyLen = 32
+	defaultJWTTTL     = 24 * time.Hour
 )
 
 // Config holds application startup settings.
@@ -20,6 +21,7 @@ type Config struct {
 	DatabaseURL     string
 	JWTSecret       string
 	JWTTTL          time.Duration
+	AdminAPIKey     string
 	ShutdownTimeout time.Duration
 }
 
@@ -43,6 +45,7 @@ func Load() (*Config, error) {
 		DatabaseURL:     os.Getenv("DATABASE_URL"),
 		JWTSecret:       os.Getenv("JWT_SECRET"),
 		JWTTTL:          jwtTTL,
+		AdminAPIKey:     os.Getenv("ADMIN_API_KEY"),
 		ShutdownTimeout: 5 * time.Second,
 	}
 
@@ -51,6 +54,9 @@ func Load() (*Config, error) {
 	}
 	if len(cfg.JWTSecret) < minJWTSecretLen {
 		return nil, fmt.Errorf("JWT_SECRET must be at least %d bytes long", minJWTSecretLen)
+	}
+	if len(cfg.AdminAPIKey) < minAdminAPIKeyLen {
+		return nil, fmt.Errorf("ADMIN_API_KEY must be at least %d bytes long", minAdminAPIKeyLen)
 	}
 
 	return cfg, nil

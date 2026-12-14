@@ -29,6 +29,16 @@ type TransferInput struct {
 	ResponseStatus int
 }
 
+// DepositInput carries validated application-level inputs for a deposit operation.
+type DepositInput struct {
+	UserID         string
+	ToAccountID    string
+	Amount         int64
+	Description    *string
+	IdempotencyKey string
+	ResponseStatus int
+}
+
 // LedgerService implements core financial business rules on top of LedgerRepository.
 type LedgerService struct {
 	repo repository.LedgerRepository
@@ -89,8 +99,50 @@ func (s *LedgerService) Transfer(ctx context.Context, input TransferInput) (*dom
 	return nil, domain.ErrDeadlock
 }
 
+func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*domain.Transaction, error) {
+	if input.Amount <= 0 {
+		return nil, domain.ErrInvalidAmount
+	}
+
+	requestHash, err := computeDepositRequestHash(input)
+	if err != nil {
+		return nil, fmt.Errorf("compute deposit request hash: %w", err)
+	}
+
+	params := repository.DepositParams{
+		UserID:         input.UserID,
+		ToAccountID:    input.ToAccountID,
+		Amount:         input.Amount,
+		Description:    input.Description,
+		IdempotencyKey: input.IdempotencyKey,
+		RequestHash:    requestHash,
+		ResponseStatus: input.ResponseStatus,
+	}
+
+	for attempt := 0; attempt < maxDeadlockRetries; attempt++ {
+		tx, err := s.repo.ExecuteDeposit(ctx, params)
+		if err == nil {
+			return tx, nil
+		}
+		if !errors.Is(err, domain.ErrDeadlock) || attempt == maxDeadlockRetries-1 {
+			return nil, err
+		}
+
+		timer := time.NewTimer(time.Duration(attempt+1) * deadlockRetryBaseMs)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	return nil, domain.ErrDeadlock
+}
+
 // Deterministic payload ensures identical transfer inputs yield the same hash regardless of JSON formatting.
 type transferHashPayload struct {
+	Operation     string  `json:"operation"`
 	FromAccountID string  `json:"from_account_id"`
 	ToAccountID   string  `json:"to_account_id"`
 	Amount        int64   `json:"amount"`
@@ -99,10 +151,33 @@ type transferHashPayload struct {
 
 func computeTransferRequestHash(input TransferInput) (string, error) {
 	raw, err := json.Marshal(transferHashPayload{
+		Operation:     string(domain.TransactionTypeTransfer),
 		FromAccountID: input.FromAccountID,
 		ToAccountID:   input.ToAccountID,
 		Amount:        input.Amount,
 		Description:   input.Description,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+type depositHashPayload struct {
+	Operation   string  `json:"operation"`
+	ToAccountID string  `json:"to_account_id"`
+	Amount      int64   `json:"amount"`
+	Description *string `json:"description"`
+}
+
+func computeDepositRequestHash(input DepositInput) (string, error) {
+	raw, err := json.Marshal(depositHashPayload{
+		Operation:   string(domain.TransactionTypeDeposit),
+		ToAccountID: input.ToAccountID,
+		Amount:      input.Amount,
+		Description: input.Description,
 	})
 	if err != nil {
 		return "", err

@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 	"strings"
 )
@@ -32,5 +33,17 @@ func (h *Handler) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 
 		ctx := context.WithValue(r.Context(), userIDContextKey{}, userID)
 		next(w, r.WithContext(ctx))
+	}
+}
+
+func (h *Handler) adminKeyMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		provided := r.Header.Get("X-Admin-Key")
+		if len(h.adminAPIKey) == 0 || subtle.ConstantTimeCompare([]byte(provided), h.adminAPIKey) != 1 {
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid or missing admin api key")
+			return
+		}
+
+		next(w, r)
 	}
 }

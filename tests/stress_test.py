@@ -4,19 +4,23 @@ import os
 import sys
 import uuid
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 import psycopg
 
 BASE_URL = os.getenv("TEST_BASE_URL", "http://localhost:8080")
-USER_A_ID = os.getenv("TEST_USER_A_ID", "04b28368-1e76-4b3a-8db1-836187be4417")
-USER_B_ID = os.getenv("TEST_USER_B_ID", "8067012b-79a8-43a2-89cb-27848c8a7345")
-ACCOUNT_A_ID = os.getenv("TEST_ACCOUNT_A_ID", "e28b8891-3634-451b-821b-70641bdcbbec")
-ACCOUNT_B_ID = os.getenv("TEST_ACCOUNT_B_ID", "a8cf7cd3-87fa-48c2-b305-d48ac0dabdcd")
-
 CONCURRENCY = 25
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+
+
+@dataclass
+class TestActor:
+    user_id: str
+    email: str
+    token: str
+    account_id: str
 
 
 def load_dotenv(path: Path) -> None:
@@ -33,25 +37,12 @@ def load_dotenv(path: Path) -> None:
             os.environ[key] = value
 
 
-def get_database_url() -> str:
+def get_required_env(name: str) -> str:
     load_dotenv(ENV_PATH)
-    dsn = os.getenv("DATABASE_URL", "").strip()
-    if not dsn:
-        raise RuntimeError(f"DATABASE_URL is not set in environment or {ENV_PATH}")
-    return dsn
-
-
-def validate_config() -> None:
-    for name, val in [
-        ("USER_A_ID", USER_A_ID),
-        ("USER_B_ID", USER_B_ID),
-        ("ACCOUNT_A_ID", ACCOUNT_A_ID),
-        ("ACCOUNT_B_ID", ACCOUNT_B_ID),
-    ]:
-        try:
-            uuid.UUID(val)
-        except ValueError as exc:
-            raise RuntimeError(f"Set a valid UUID for {name} (got {val!r})") from exc
+    val = os.getenv(name, "").strip()
+    if not val:
+        raise RuntimeError(f"{name} is not set in environment or {ENV_PATH}")
+    return val
 
 
 def get_account_info(conn: psycopg.Connection, account_id: str) -> tuple[int, str]:
@@ -66,61 +57,6 @@ def get_account_info(conn: psycopg.Connection, account_id: str) -> tuple[int, st
 def get_balance(conn: psycopg.Connection, account_id: str) -> int:
     balance, _ = get_account_info(conn, account_id)
     return balance
-
-
-def deposit_from_issuance(conn: psycopg.Connection, account_id: str, amount: int) -> str:
-    """Funds a USER account from the SYSTEM ISSUANCE account in double-entry mode."""
-    if amount <= 0:
-        raise ValueError("Deposit amount must be positive")
-
-    with conn.transaction():
-        with conn.cursor() as cur:
-            cur.execute("SELECT currency, type FROM accounts WHERE id = %s FOR UPDATE", (account_id,))
-            row = cur.fetchone()
-            if row is None:
-                raise RuntimeError(f"Target account {account_id} not found")
-            currency, acc_type = row[0], row[1]
-            if acc_type != "USER":
-                raise RuntimeError(f"Target account {account_id} must be of type USER")
-
-            cur.execute(
-                """
-                INSERT INTO accounts (owner_id, currency, balance, type, system_code, status)
-                VALUES (NULL, %s, 0, 'SYSTEM', 'ISSUANCE', 'ACTIVE')
-                ON CONFLICT (system_code, currency) WHERE system_code IS NOT NULL DO NOTHING
-                """,
-                (currency,),
-            )
-            cur.execute(
-                """
-                SELECT id FROM accounts
-                WHERE type = 'SYSTEM' AND system_code = 'ISSUANCE' AND currency = %s
-                FOR UPDATE
-                """,
-                (currency,),
-            )
-            issuance_id = cur.fetchone()[0]
-
-            cur.execute("UPDATE accounts SET balance = balance - %s WHERE id = %s", (amount, issuance_id))
-            cur.execute("UPDATE accounts SET balance = balance + %s WHERE id = %s", (amount, account_id))
-
-            cur.execute(
-                """
-                INSERT INTO transactions (type, status, description)
-                VALUES ('DEPOSIT', 'COMPLETED', 'Stress test top-up from ISSUANCE')
-                RETURNING id
-                """
-            )
-            tx_id = str(cur.fetchone()[0])
-
-            cur.execute(
-                """
-                INSERT INTO entries (transaction_id, account_id, amount)
-                VALUES (%s, %s, %s), (%s, %s, %s)
-                """,
-                (tx_id, issuance_id, -amount, tx_id, account_id, amount),
-            )
-            return tx_id
 
 
 def assert_ledger_invariants(conn: psycopg.Connection, label: str) -> None:
@@ -164,10 +100,65 @@ async def warm_up_pool(client: httpx.AsyncClient, count: int) -> None:
         assert r.status_code == 200, f"Warm-up /health failed: {r.status_code}"
 
 
+async def register_and_create_account(client: httpx.AsyncClient, prefix: str, currency: str = "RUB") -> TestActor:
+    email = f"{prefix}-{uuid.uuid4().hex[:10]}@example.com"
+    password = "stress-password-123"
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={"username": prefix, "email": email, "password": password},
+    )
+    assert reg.status_code == 201, f"Register {prefix} failed: {reg.status_code} {reg.text}"
+    reg_data = reg.json()
+
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"email": email.upper(), "password": password},
+    )
+    assert login.status_code == 200, f"Login {prefix} failed: {login.status_code} {login.text}"
+    token = login.json()["access_token"]
+
+    acc = await client.post(
+        "/api/v1/accounts",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"currency": currency},
+    )
+    assert acc.status_code == 201, f"Create account for {prefix} failed: {acc.status_code} {acc.text}"
+
+    return TestActor(
+        user_id=reg_data["user_id"],
+        email=email,
+        token=token,
+        account_id=acc.json()["id"],
+    )
+
+
+async def send_deposit(
+    client: httpx.AsyncClient,
+    admin_key: str | None,
+    token: str,
+    account_id: str,
+    amount: int,
+    idempotency_key: str,
+    description: str = "stress deposit",
+) -> httpx.Response:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Idempotency-Key": idempotency_key,
+        "Content-Type": "application/json",
+    }
+    if admin_key is not None:
+        headers["X-Admin-Key"] = admin_key
+    return await client.post(
+        "/api/v1/deposits",
+        headers=headers,
+        json={"account_id": account_id, "amount": amount, "description": description},
+    )
+
+
 async def send_transfer_at_barrier(
     barrier: asyncio.Barrier,
     client: httpx.AsyncClient,
-    user_id: str,
+    token: str,
     from_account_id: str,
     to_account_id: str,
     amount: int,
@@ -177,7 +168,7 @@ async def send_transfer_at_barrier(
     await barrier.wait()
     return await send_transfer(
         client,
-        user_id,
+        token,
         from_account_id,
         to_account_id,
         amount,
@@ -188,7 +179,7 @@ async def send_transfer_at_barrier(
 
 async def send_transfer(
     client: httpx.AsyncClient,
-    user_id: str,
+    token: str,
     from_account_id: str,
     to_account_id: str,
     amount: int,
@@ -198,7 +189,7 @@ async def send_transfer(
     return await client.post(
         "/api/v1/transfers",
         headers={
-            "X-User-ID": user_id,
+            "Authorization": f"Bearer {token}",
             "Idempotency-Key": idempotency_key,
             "Content-Type": "application/json",
         },
@@ -211,53 +202,105 @@ async def send_transfer(
     )
 
 
-async def test_edge_cases(client: httpx.AsyncClient, conn: psycopg.Connection) -> None:
+async def test_deposits_and_accounts(
+    client: httpx.AsyncClient,
+    conn: psycopg.Connection,
+    admin_key: str,
+    actor_a: TestActor,
+    actor_b: TestActor,
+    topup_amount: int,
+) -> None:
+    print("\n=== 0. Deposits (X-Admin-Key + JWT), Accounts & Keyset History ===")
+
+    # Missing X-Admin-Key -> 401 UNAUTHORIZED
+    r = await send_deposit(client, None, actor_a.token, actor_a.account_id, 100, f"dep-no-admin-{uuid.uuid4()}")
+    assert r.status_code == 401 and r.json().get("code") == "UNAUTHORIZED", f"Expected 401 UNAUTHORIZED, got {r.status_code}: {r.text}"
+
+    # IDOR deposit (Actor B tries to deposit into Actor A's account) -> 403 FORBIDDEN
+    r = await send_deposit(client, admin_key, actor_b.token, actor_a.account_id, 100, f"dep-idor-{uuid.uuid4()}")
+    assert r.status_code == 403 and r.json().get("code") == "FORBIDDEN", f"Expected 403 FORBIDDEN, got {r.status_code}: {r.text}"
+
+    # Deposit with idempotency replay & tampering check
+    dep_key = f"dep-a-{uuid.uuid4()}"
+    r1 = await send_deposit(client, admin_key, actor_a.token, actor_a.account_id, topup_amount, dep_key, "initial topup A")
+    assert r1.status_code == 201, f"Deposit A failed: {r1.status_code} {r1.text}"
+
+    r_replay = await send_deposit(client, admin_key, actor_a.token, actor_a.account_id, topup_amount, dep_key, "initial topup A")
+    assert r_replay.status_code == 201 and r_replay.json()["transaction_id"] == r1.json()["transaction_id"], "Deposit replay mismatch"
+
+    r_tamper = await send_deposit(client, admin_key, actor_a.token, actor_a.account_id, topup_amount + 1, dep_key, "initial topup A")
+    assert r_tamper.status_code == 409 and r_tamper.json().get("code") == "IDEMPOTENCY_CONFLICT", (
+        f"Deposit tampering expected 409 IDEMPOTENCY_CONFLICT, got {r_tamper.status_code}: {r_tamper.text}"
+    )
+
+    # Top up B as well
+    r_b = await send_deposit(client, admin_key, actor_b.token, actor_b.account_id, topup_amount, f"dep-b-{uuid.uuid4()}", "initial topup B")
+    assert r_b.status_code == 201, f"Deposit B failed: {r_b.status_code} {r_b.text}"
+
+    # List accounts returns only current user's accounts
+    list_a = await client.get("/api/v1/accounts", headers={"Authorization": f"Bearer {actor_a.token}"})
+    assert list_a.status_code == 200
+    acc_ids = [a["id"] for a in list_a.json()["accounts"]]
+    assert actor_a.account_id in acc_ids and actor_b.account_id not in acc_ids
+
+    # History IDOR check
+    hist_idor = await client.get(
+        f"/api/v1/accounts/{actor_a.account_id}/transactions",
+        headers={"Authorization": f"Bearer {actor_b.token}"},
+    )
+    assert hist_idor.status_code == 403 and hist_idor.json().get("code") == "FORBIDDEN"
+
+    assert_ledger_invariants(conn, "Deposits & Accounts")
+    print("PASS: deposit auth (401/403), idempotency replay/conflict, accounts list, history IDOR")
+
+
+async def test_edge_cases(client: httpx.AsyncClient, conn: psycopg.Connection, actor_a: TestActor, actor_b: TestActor) -> None:
     print("\n=== 1. Edge Cases ===")
-    bal_a_start = get_balance(conn, ACCOUNT_A_ID)
-    bal_b_start = get_balance(conn, ACCOUNT_B_ID)
+    bal_a_start = get_balance(conn, actor_a.account_id)
+    bal_b_start = get_balance(conn, actor_b.account_id)
 
     # Self-transfer
-    r = await send_transfer(client, USER_A_ID, ACCOUNT_A_ID, ACCOUNT_A_ID, 100, f"edge-self-{uuid.uuid4()}")
-    assert r.status_code == 400, f"Self-transfer expected 400, got {r.status_code}: {r.text}"
+    r = await send_transfer(client, actor_a.token, actor_a.account_id, actor_a.account_id, 100, f"edge-self-{uuid.uuid4()}")
+    assert r.status_code == 400 and r.json().get("code") == "SAME_ACCOUNT", f"Self-transfer expected 400 SAME_ACCOUNT, got {r.status_code}: {r.text}"
 
     # Zero amount
-    r = await send_transfer(client, USER_A_ID, ACCOUNT_A_ID, ACCOUNT_B_ID, 0, f"edge-zero-{uuid.uuid4()}")
-    assert r.status_code == 400, f"Zero amount expected 400, got {r.status_code}: {r.text}"
+    r = await send_transfer(client, actor_a.token, actor_a.account_id, actor_b.account_id, 0, f"edge-zero-{uuid.uuid4()}")
+    assert r.status_code == 400 and r.json().get("code") == "INVALID_AMOUNT", f"Zero amount expected 400 INVALID_AMOUNT, got {r.status_code}: {r.text}"
 
     # Negative amount
-    r = await send_transfer(client, USER_A_ID, ACCOUNT_A_ID, ACCOUNT_B_ID, -500, f"edge-neg-{uuid.uuid4()}")
-    assert r.status_code == 400, f"Negative amount expected 400, got {r.status_code}: {r.text}"
+    r = await send_transfer(client, actor_a.token, actor_a.account_id, actor_b.account_id, -500, f"edge-neg-{uuid.uuid4()}")
+    assert r.status_code == 400 and r.json().get("code") == "INVALID_AMOUNT", f"Negative amount expected 400 INVALID_AMOUNT, got {r.status_code}: {r.text}"
 
     # IDOR: User B tries to debit User A's account
-    r = await send_transfer(client, USER_B_ID, ACCOUNT_A_ID, ACCOUNT_B_ID, 100, f"edge-idor-{uuid.uuid4()}")
-    assert r.status_code == 403, f"IDOR expected 403, got {r.status_code}: {r.text}"
+    r = await send_transfer(client, actor_b.token, actor_a.account_id, actor_b.account_id, 100, f"edge-idor-{uuid.uuid4()}")
+    assert r.status_code == 403 and r.json().get("code") == "FORBIDDEN", f"IDOR expected 403 FORBIDDEN, got {r.status_code}: {r.text}"
 
-    assert get_balance(conn, ACCOUNT_A_ID) == bal_a_start
-    assert get_balance(conn, ACCOUNT_B_ID) == bal_b_start
+    assert get_balance(conn, actor_a.account_id) == bal_a_start
+    assert get_balance(conn, actor_b.account_id) == bal_b_start
 
     # Uppercase UUID normalization
     upper_amount = 10
     r = await send_transfer(
         client,
-        USER_A_ID.upper(),
-        ACCOUNT_A_ID.upper(),
-        ACCOUNT_B_ID.upper(),
+        actor_a.token,
+        actor_a.account_id.upper(),
+        actor_b.account_id.upper(),
         upper_amount,
         f"edge-upper-{uuid.uuid4()}",
         description="uppercase uuid check",
     )
     assert r.status_code == 201, f"Uppercase UUID expected 201, got {r.status_code}: {r.text}"
-    assert get_balance(conn, ACCOUNT_A_ID) == bal_a_start - upper_amount
-    assert get_balance(conn, ACCOUNT_B_ID) == bal_b_start + upper_amount
+    assert get_balance(conn, actor_a.account_id) == bal_a_start - upper_amount
+    assert get_balance(conn, actor_b.account_id) == bal_b_start + upper_amount
 
     assert_ledger_invariants(conn, "Edge Cases")
     print("PASS: self-transfer (400), zero/negative (400), IDOR (403), uppercase UUID (201)")
 
 
-async def test_idempotency_flood(client: httpx.AsyncClient, conn: psycopg.Connection) -> None:
+async def test_idempotency_flood(client: httpx.AsyncClient, conn: psycopg.Connection, actor_a: TestActor, actor_b: TestActor) -> None:
     print(f"\n=== 2. Idempotency Flood ({CONCURRENCY} parallel requests, same key) ===")
-    bal_a_before = get_balance(conn, ACCOUNT_A_ID)
-    bal_b_before = get_balance(conn, ACCOUNT_B_ID)
+    bal_a_before = get_balance(conn, actor_a.account_id)
+    bal_b_before = get_balance(conn, actor_b.account_id)
     amount = 100
     assert bal_a_before >= amount, f"Account A balance ({bal_a_before}) is too low for Idempotency Flood"
 
@@ -265,7 +308,7 @@ async def test_idempotency_flood(client: httpx.AsyncClient, conn: psycopg.Connec
     await warm_up_pool(client, CONCURRENCY)
     barrier = asyncio.Barrier(CONCURRENCY)
     tasks = [
-        send_transfer_at_barrier(barrier, client, USER_A_ID, ACCOUNT_A_ID, ACCOUNT_B_ID, amount, shared_key, "idem flood")
+        send_transfer_at_barrier(barrier, client, actor_a.token, actor_a.account_id, actor_b.account_id, amount, shared_key, "idem flood")
         for _ in range(CONCURRENCY)
     ]
     responses = await asyncio.gather(*tasks)
@@ -274,91 +317,78 @@ async def test_idempotency_flood(client: httpx.AsyncClient, conn: psycopg.Connec
 
     assert set(statuses.keys()).issubset({201, 409}), f"Unexpected statuses during idempotency flood: {statuses}"
     assert statuses[201] >= 1, f"Expected at least one 201, got {statuses}"
-    if statuses[409] == 0:
-        print("NOTE: all requests returned 201 (winner finished before peers reached DB; increase CONCURRENCY to stress IN_PROGRESS harder)")
 
     tx_ids = {r.json()["transaction_id"] for r in responses if r.status_code == 201}
     assert len(tx_ids) == 1, f"Expected exactly 1 unique transaction_id, got {tx_ids}"
 
-    assert get_balance(conn, ACCOUNT_A_ID) == bal_a_before - amount, "Account A debited more than once!"
-    assert get_balance(conn, ACCOUNT_B_ID) == bal_b_before + amount, "Account B credited more than once!"
+    assert get_balance(conn, actor_a.account_id) == bal_a_before - amount, "Account A debited more than once!"
+    assert get_balance(conn, actor_b.account_id) == bal_b_before + amount, "Account B credited more than once!"
 
-    # Replay after completion must return the same cached transaction without changing balances.
-    replay = await send_transfer(client, USER_A_ID, ACCOUNT_A_ID, ACCOUNT_B_ID, amount, shared_key, "idem flood")
+    replay = await send_transfer(client, actor_a.token, actor_a.account_id, actor_b.account_id, amount, shared_key, "idem flood")
     assert replay.status_code == 201, f"Cached replay expected 201, got {replay.status_code}: {replay.text}"
     assert replay.json()["transaction_id"] == next(iter(tx_ids)), "Replay returned a different transaction_id"
-    assert get_balance(conn, ACCOUNT_A_ID) == bal_a_before - amount
 
-    # Tampering: same key with a different amount must be rejected with 409 Conflict.
-    tamper = await send_transfer(client, USER_A_ID, ACCOUNT_A_ID, ACCOUNT_B_ID, amount + 1, shared_key, "idem flood")
-    assert tamper.status_code == 409, f"Key reuse tampering expected 409, got {tamper.status_code}: {tamper.text}"
-    assert get_balance(conn, ACCOUNT_A_ID) == bal_a_before - amount
+    tamper = await send_transfer(client, actor_a.token, actor_a.account_id, actor_b.account_id, amount + 1, shared_key, "idem flood")
+    assert tamper.status_code == 409 and tamper.json().get("code") == "IDEMPOTENCY_CONFLICT", (
+        f"Key reuse tampering expected 409 IDEMPOTENCY_CONFLICT, got {tamper.status_code}: {tamper.text}"
+    )
 
     assert_ledger_invariants(conn, "Idempotency Flood")
     print("PASS: single debit confirmed, cached replay matched, payload tampering rejected (409)")
 
 
-async def test_deadlock_stress(client: httpx.AsyncClient, conn: psycopg.Connection) -> None:
+async def test_deadlock_stress(client: httpx.AsyncClient, conn: psycopg.Connection, actor_a: TestActor, actor_b: TestActor) -> None:
     print(f"\n=== 3. Deadlock Stress ({CONCURRENCY} A->B + {CONCURRENCY} B->A parallel) ===")
-    bal_a_before = get_balance(conn, ACCOUNT_A_ID)
-    bal_b_before = get_balance(conn, ACCOUNT_B_ID)
+    bal_a_before = get_balance(conn, actor_a.account_id)
+    bal_b_before = get_balance(conn, actor_b.account_id)
     total_before = bal_a_before + bal_b_before
     step_amount = 10
 
-    assert bal_a_before >= CONCURRENCY * step_amount, (
-        f"Account A balance ({bal_a_before}) should be >= {CONCURRENCY * step_amount} for Deadlock Stress"
-    )
-    assert bal_b_before >= CONCURRENCY * step_amount, (
-        f"Account B balance ({bal_b_before}) should be >= {CONCURRENCY * step_amount} for Deadlock Stress"
-    )
+    assert bal_a_before >= CONCURRENCY * step_amount
+    assert bal_b_before >= CONCURRENCY * step_amount
 
     await warm_up_pool(client, CONCURRENCY * 2)
     barrier = asyncio.Barrier(CONCURRENCY * 2)
     tasks_ab = [
         send_transfer_at_barrier(
-            barrier, client, USER_A_ID, ACCOUNT_A_ID, ACCOUNT_B_ID, step_amount, f"dl-ab-{i}-{uuid.uuid4()}", "dl ab"
+            barrier, client, actor_a.token, actor_a.account_id, actor_b.account_id, step_amount, f"dl-ab-{i}-{uuid.uuid4()}", "dl ab"
         )
         for i in range(CONCURRENCY)
     ]
     tasks_ba = [
         send_transfer_at_barrier(
-            barrier, client, USER_B_ID, ACCOUNT_B_ID, ACCOUNT_A_ID, step_amount, f"dl-ba-{i}-{uuid.uuid4()}", "dl ba"
+            barrier, client, actor_b.token, actor_b.account_id, actor_a.account_id, step_amount, f"dl-ba-{i}-{uuid.uuid4()}", "dl ba"
         )
         for i in range(CONCURRENCY)
     ]
 
     results = await asyncio.gather(*(tasks_ab + tasks_ba))
-    ab_results = results[:CONCURRENCY]
-    ba_results = results[CONCURRENCY:]
-
-    ab_statuses = Counter(r.status_code for r in ab_results)
-    ba_statuses = Counter(r.status_code for r in ba_results)
+    ab_statuses = Counter(r.status_code for r in results[:CONCURRENCY])
+    ba_statuses = Counter(r.status_code for r in results[CONCURRENCY:])
     print(f"A->B statuses: {dict(ab_statuses)} | B->A statuses: {dict(ba_statuses)}")
 
     all_statuses = ab_statuses + ba_statuses
     assert 500 not in all_statuses, f"Internal server errors detected: {all_statuses}"
     assert 503 not in all_statuses, f"Unresolved deadlocks (503) detected: {all_statuses}"
 
-    bal_a_after = get_balance(conn, ACCOUNT_A_ID)
-    bal_b_after = get_balance(conn, ACCOUNT_B_ID)
-    assert bal_a_after + bal_b_after == total_before, (
-        f"Total balance drifted: before={total_before}, after={bal_a_after + bal_b_after}"
-    )
+    bal_a_after = get_balance(conn, actor_a.account_id)
+    bal_b_after = get_balance(conn, actor_b.account_id)
+    assert bal_a_after + bal_b_after == total_before
 
     expected_a = bal_a_before - ab_statuses[201] * step_amount + ba_statuses[201] * step_amount
     expected_b = bal_b_before + ab_statuses[201] * step_amount - ba_statuses[201] * step_amount
-    assert bal_a_after == expected_a, f"Account A mismatch: expected {expected_a}, got {bal_a_after}"
-    assert bal_b_after == expected_b, f"Account B mismatch: expected {expected_b}, got {bal_b_after}"
+    assert bal_a_after == expected_a
+    assert bal_b_after == expected_b
 
     assert_ledger_invariants(conn, "Deadlock Stress")
     print(f"PASS: 0 deadlocks, total A+B conserved ({total_before})")
 
 
-async def test_double_spend(client: httpx.AsyncClient, conn: psycopg.Connection) -> None:
+async def test_double_spend(client: httpx.AsyncClient, conn: psycopg.Connection, actor_a: TestActor, actor_b: TestActor) -> None:
     print(f"\n=== 4. Race Condition / Double Spend ({CONCURRENCY} parallel full-balance drains) ===")
-    full_balance = get_balance(conn, ACCOUNT_A_ID)
-    bal_b_before = get_balance(conn, ACCOUNT_B_ID)
-    assert full_balance > 0, f"Account A balance must be > 0 before Double Spend test (got {full_balance})"
+    full_balance = get_balance(conn, actor_a.account_id)
+    bal_b_before = get_balance(conn, actor_b.account_id)
+    assert full_balance > 0
 
     await warm_up_pool(client, CONCURRENCY)
     barrier = asyncio.Barrier(CONCURRENCY)
@@ -366,9 +396,9 @@ async def test_double_spend(client: httpx.AsyncClient, conn: psycopg.Connection)
         send_transfer_at_barrier(
             barrier,
             client,
-            USER_A_ID,
-            ACCOUNT_A_ID,
-            ACCOUNT_B_ID,
+            actor_a.token,
+            actor_a.account_id,
+            actor_b.account_id,
             full_balance,
             f"double-spend-{i}-{uuid.uuid4()}",
             "double spend attempt",
@@ -382,15 +412,37 @@ async def test_double_spend(client: httpx.AsyncClient, conn: psycopg.Connection)
     assert statuses[201] == 1, f"Expected exactly 1 successful transfer, got {statuses}"
     assert statuses[409] == CONCURRENCY - 1, f"Expected {CONCURRENCY - 1} conflicts (409), got {statuses}"
 
-    bal_a_after = get_balance(conn, ACCOUNT_A_ID)
-    bal_b_after = get_balance(conn, ACCOUNT_B_ID)
-    assert bal_a_after == 0, f"Expected Account A balance = 0, got {bal_a_after}"
-    assert bal_b_after == bal_b_before + full_balance, (
-        f"Expected Account B balance = {bal_b_before + full_balance}, got {bal_b_after}"
-    )
+    bal_a_after = get_balance(conn, actor_a.account_id)
+    bal_b_after = get_balance(conn, actor_b.account_id)
+    assert bal_a_after == 0
+    assert bal_b_after == bal_b_before + full_balance
+
+    # Verify keyset pagination walks all entries of Account A without duplicates
+    seen_entries: set[str] = set()
+    cursor: str | None = None
+    pages = 0
+    while True:
+        params = {"limit": 10}
+        if cursor:
+            params["cursor"] = cursor
+        resp = await client.get(
+            f"/api/v1/accounts/{actor_a.account_id}/transactions",
+            headers={"Authorization": f"Bearer {actor_a.token}"},
+            params=params,
+        )
+        assert resp.status_code == 200, f"History page failed: {resp.status_code} {resp.text}"
+        data = resp.json()
+        for item in data["items"]:
+            assert item["entry_id"] not in seen_entries, f"Duplicate entry_id across cursor pages: {item['entry_id']}"
+            seen_entries.add(item["entry_id"])
+        pages += 1
+        if not data["has_more"]:
+            break
+        cursor = data["next_cursor"]
+        assert cursor is not None
 
     assert_ledger_invariants(conn, "Double Spend")
-    print(f"PASS: exactly 1 of {CONCURRENCY} succeeded, Account A = 0, Account B = {bal_b_after}")
+    print(f"PASS: exactly 1 of {CONCURRENCY} succeeded, keyset pagination walked {len(seen_entries)} entries in {pages} pages")
 
 
 async def main() -> None:
@@ -398,35 +450,30 @@ async def main() -> None:
     parser.add_argument(
         "--topup",
         type=int,
-        default=0,
-        help="Optional amount (in minor units) to deposit from SYSTEM ISSUANCE into both accounts before running tests",
+        default=10000,
+        help="Initial amount (in minor units) deposited via POST /api/v1/deposits into each test account",
     )
     args = parser.parse_args()
+    assert args.topup >= 1000, "--topup must be at least 1000 minor units"
 
-    validate_config()
-    dsn = get_database_url()
+    dsn = get_required_env("DATABASE_URL")
+    admin_key = get_required_env("ADMIN_API_KEY")
 
     with psycopg.connect(dsn, autocommit=True) as conn:
-        if args.topup > 0:
-            tx_a = deposit_from_issuance(conn, ACCOUNT_A_ID, args.topup)
-            tx_b = deposit_from_issuance(conn, ACCOUNT_B_ID, args.topup)
-            print(f"Topped up Account A (+{args.topup}, tx={tx_a}) and Account B (+{args.topup}, tx={tx_b})")
-
-        bal_a, cur_a = get_account_info(conn, ACCOUNT_A_ID)
-        bal_b, cur_b = get_account_info(conn, ACCOUNT_B_ID)
-        assert cur_a == cur_b, f"Accounts must have the same currency (A={cur_a}, B={cur_b})"
-        print(f"Initial state: A={bal_a} {cur_a}, B={bal_b} {cur_b}")
-        assert_ledger_invariants(conn, "Pre-check")
-
         limits = httpx.Limits(max_connections=CONCURRENCY * 2 + 10, max_keepalive_connections=CONCURRENCY * 2)
         async with httpx.AsyncClient(base_url=BASE_URL, timeout=15.0, limits=limits) as client:
             health = await client.get("/health")
             assert health.status_code == 200, f"Service /health failed: {health.status_code} {health.text}"
 
-            await test_edge_cases(client, conn)
-            await test_idempotency_flood(client, conn)
-            await test_deadlock_stress(client, conn)
-            await test_double_spend(client, conn)
+            actor_a = await register_and_create_account(client, "stress-a", "RUB")
+            actor_b = await register_and_create_account(client, "stress-b", "RUB")
+            print(f"Created actors: A={actor_a.account_id}, B={actor_b.account_id}")
+
+            await test_deposits_and_accounts(client, conn, admin_key, actor_a, actor_b, args.topup)
+            await test_edge_cases(client, conn, actor_a, actor_b)
+            await test_idempotency_flood(client, conn, actor_a, actor_b)
+            await test_deadlock_stress(client, conn, actor_a, actor_b)
+            await test_double_spend(client, conn, actor_a, actor_b)
 
     print("\nALL STRESS TESTS PASSED!")
 

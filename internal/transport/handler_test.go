@@ -31,10 +31,29 @@ func newStubRepo() *stubRepo {
 	}
 }
 
+const testAdminAPIKey = "admin-secret-key-at-least-32-bytes-long"
+
 func (s *stubRepo) Ping(context.Context) error { return nil }
 
 func (s *stubRepo) ExecuteTransfer(context.Context, repository.TransferParams) (*domain.Transaction, error) {
 	return nil, domain.ErrInsufficientFunds
+}
+
+func (s *stubRepo) ExecuteDeposit(_ context.Context, p repository.DepositParams) (*domain.Transaction, error) {
+	acc, ok := s.accounts[p.ToAccountID]
+	if !ok {
+		return nil, domain.ErrAccountNotFound
+	}
+	if acc.OwnerID == nil || *acc.OwnerID != p.UserID {
+		return nil, domain.ErrForbidden
+	}
+	return &domain.Transaction{
+		ID:          uuid.NewString(),
+		Type:        domain.TransactionTypeDeposit,
+		Status:      domain.TransactionStatusCompleted,
+		Description: p.Description,
+		CreatedAt:   time.Now().UTC(),
+	}, nil
 }
 
 func (s *stubRepo) CreateAccount(_ context.Context, userID string, currency domain.Currency) (*domain.Account, error) {
@@ -126,7 +145,7 @@ func TestHandler_AuthAndErrorContract(t *testing.T) {
 	repo := newStubRepo()
 	ledgerSvc := service.NewLedgerService(repo)
 	authSvc := service.NewAuthService(repo, "0123456789abcdef0123456789abcdef", time.Hour)
-	router := NewHandler(ledgerSvc, authSvc).Routes()
+	router := NewHandler(ledgerSvc, authSvc, testAdminAPIKey).Routes()
 
 	// 1. Transfer without Authorization header -> 401 UNAUTHORIZED
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/transfers", bytes.NewBufferString(`{}`))
@@ -185,7 +204,7 @@ func TestHandler_AccountsAndHistoryKeysetIDOR(t *testing.T) {
 	repo := newStubRepo()
 	ledgerSvc := service.NewLedgerService(repo)
 	authSvc := service.NewAuthService(repo, "0123456789abcdef0123456789abcdef", time.Hour)
-	router := NewHandler(ledgerSvc, authSvc).Routes()
+	router := NewHandler(ledgerSvc, authSvc, testAdminAPIKey).Routes()
 
 	register := func(username, email string) dto.AuthResponse {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewBufferString(
@@ -315,5 +334,78 @@ func TestHandler_AccountsAndHistoryKeysetIDOR(t *testing.T) {
 	}
 	if limitErr.Code != "ACCOUNT_LIMIT_REACHED" {
 		t.Fatalf("expected ACCOUNT_LIMIT_REACHED, got %+v", limitErr)
+	}
+}
+
+func TestHandler_DepositsAdminKeyAndAuth(t *testing.T) {
+	repo := newStubRepo()
+	ledgerSvc := service.NewLedgerService(repo)
+	authSvc := service.NewAuthService(repo, "0123456789abcdef0123456789abcdef", time.Hour)
+	router := NewHandler(ledgerSvc, authSvc, testAdminAPIKey).Routes()
+
+	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewBufferString(
+		`{"username":"alice","email":"alice@example.com","password":"password123"}`,
+	))
+	regRec := httptest.NewRecorder()
+	router.ServeHTTP(regRec, regReq)
+	var alice dto.AuthResponse
+	_ = json.NewDecoder(regRec.Body).Decode(&alice)
+
+	accReq := httptest.NewRequest(http.MethodPost, "/api/v1/accounts", bytes.NewBufferString(`{"currency":"RUB"}`))
+	accReq.Header.Set("Authorization", "Bearer "+alice.AccessToken)
+	accRec := httptest.NewRecorder()
+	router.ServeHTTP(accRec, accReq)
+	var acc dto.AccountResponse
+	_ = json.NewDecoder(accRec.Body).Decode(&acc)
+
+	body := `{"account_id":"` + acc.ID + `","amount":5000,"description":"initial topup"}`
+
+	// Missing X-Admin-Key -> 401 UNAUTHORIZED
+	r1 := httptest.NewRequest(http.MethodPost, "/api/v1/deposits", bytes.NewBufferString(body))
+	r1.Header.Set("Authorization", "Bearer "+alice.AccessToken)
+	r1.Header.Set("Idempotency-Key", "dep-1")
+	w1 := httptest.NewRecorder()
+	router.ServeHTTP(w1, r1)
+	if w1.Code != http.StatusUnauthorized {
+		t.Fatalf("missing X-Admin-Key expected 401, got %d", w1.Code)
+	}
+
+	// Wrong X-Admin-Key -> 401 UNAUTHORIZED
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/deposits", bytes.NewBufferString(body))
+	r2.Header.Set("X-Admin-Key", "wrong-key")
+	r2.Header.Set("Authorization", "Bearer "+alice.AccessToken)
+	r2.Header.Set("Idempotency-Key", "dep-2")
+	w2 := httptest.NewRecorder()
+	router.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong X-Admin-Key expected 401, got %d", w2.Code)
+	}
+
+	// Valid X-Admin-Key without JWT -> 401 UNAUTHORIZED
+	r3 := httptest.NewRequest(http.MethodPost, "/api/v1/deposits", bytes.NewBufferString(body))
+	r3.Header.Set("X-Admin-Key", testAdminAPIKey)
+	r3.Header.Set("Idempotency-Key", "dep-3")
+	w3 := httptest.NewRecorder()
+	router.ServeHTTP(w3, r3)
+	if w3.Code != http.StatusUnauthorized {
+		t.Fatalf("missing JWT expected 401, got %d", w3.Code)
+	}
+
+	// Valid X-Admin-Key + JWT -> 201 Created
+	r4 := httptest.NewRequest(http.MethodPost, "/api/v1/deposits", bytes.NewBufferString(body))
+	r4.Header.Set("X-Admin-Key", testAdminAPIKey)
+	r4.Header.Set("Authorization", "Bearer "+alice.AccessToken)
+	r4.Header.Set("Idempotency-Key", "dep-4")
+	w4 := httptest.NewRecorder()
+	router.ServeHTTP(w4, r4)
+	if w4.Code != http.StatusCreated {
+		t.Fatalf("valid deposit expected 201, got %d: %s", w4.Code, w4.Body.String())
+	}
+	var depResp dto.DepositResponse
+	if err := json.NewDecoder(w4.Body).Decode(&depResp); err != nil {
+		t.Fatalf("decode deposit response: %v", err)
+	}
+	if depResp.Type != "DEPOSIT" || depResp.Status != "COMPLETED" || depResp.TransactionID == "" {
+		t.Fatalf("unexpected deposit response: %+v", depResp)
 	}
 }
