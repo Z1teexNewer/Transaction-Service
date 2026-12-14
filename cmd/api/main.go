@@ -37,7 +37,8 @@ func main() {
 
 	repo := repository.NewPostgresRepo(pool)
 	ledgerSvc := service.NewLedgerService(repo)
-	handler := transport.NewHandler(ledgerSvc)
+	authSvc := service.NewAuthService(repo, cfg.JWTSecret, cfg.JWTTTL)
+	handler := transport.NewHandler(ledgerSvc, authSvc)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

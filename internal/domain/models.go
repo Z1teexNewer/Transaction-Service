@@ -92,6 +92,16 @@ type Entry struct {
 	CreatedAt     time.Time
 }
 
+type AccountTransaction struct {
+	EntryID       string
+	TransactionID string
+	Type          TransactionType
+	Status        TransactionStatus
+	Amount        int64
+	Description   *string
+	CreatedAt     time.Time
+}
+
 type IdempotencyKey struct {
 	ID             string
 	UserID         string

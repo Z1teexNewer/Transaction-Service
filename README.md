@@ -76,7 +76,7 @@ go run ./cmd/api
 Проверяет доступность PostgreSQL через `pgxpool.Ping`.
 
 - `200 OK`: `{"status":"ok"}`
-- `503 Service Unavailable`: `{"error":"database unavailable"}`
+- `503 Service Unavailable`: `{"code":"SERVICE_UNAVAILABLE","message":"database unavailable"}`
 
 ### `POST /api/v1/transfers`
 

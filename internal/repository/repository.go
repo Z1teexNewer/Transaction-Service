@@ -32,6 +32,9 @@ type TransferParams struct {
 type LedgerRepository interface {
 	Ping(ctx context.Context) error
 	ExecuteTransfer(ctx context.Context, params TransferParams) (*domain.Transaction, error)
+	CreateAccount(ctx context.Context, userID string, currency domain.Currency) (*domain.Account, error)
+	ListUserAccounts(ctx context.Context, userID string) ([]domain.Account, error)
+	ListAccountTransactions(ctx context.Context, params ListAccountTransactionsParams) ([]domain.AccountTransaction, bool, error)
 }
 
 // NewPostgresPool creates and verifies a pgxpool connection pool for PostgreSQL.
@@ -404,8 +407,13 @@ func mapPgError(err error) error {
 		return fmt.Errorf("%w: %v", domain.ErrAmountOverflow, err)
 	case "22P02":
 		return fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
+	case "23505":
+		if pgErr.ConstraintName == "uq_users_email" {
+			return fmt.Errorf("%w: %v", domain.ErrEmailAlreadyExists, err)
+		}
+		return err
 	case "23503":
-		if pgErr.ConstraintName == "idempotency_keys_user_id_fkey" {
+		if pgErr.ConstraintName == "idempotency_keys_user_id_fkey" || pgErr.ConstraintName == "accounts_owner_id_fkey" {
 			return fmt.Errorf("%w: %v", domain.ErrUserNotFound, err)
 		}
 		return fmt.Errorf("%w: %v", domain.ErrAccountNotFound, err)
